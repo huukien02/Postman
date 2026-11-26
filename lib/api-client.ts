@@ -182,9 +182,27 @@ async function sendViaProxy(req: BuiltRequest, opts: SendOptions): Promise<Respo
   );
 }
 
+/** localhost / 127.x / ::1 — trình duyệt coi là "an toàn", gọi http từ trang https vẫn được. */
+function isLoopback(hostname: string): boolean {
+  const h = hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  return h === "localhost" || h.endsWith(".localhost") || h === "::1" || /^127\./.test(h);
+}
+
+/** Target là máy người dùng nhưng app (và proxy) chạy ở server khác -> proxy không với tới. */
+function proxyCannotReach(req: BuiltRequest): boolean {
+  if (typeof window === "undefined") return false;
+  return isLoopback(new URL(req.url).hostname) && !isLoopback(window.location.hostname);
+}
+
 /** Lý do nên đi thẳng qua proxy, không cần thử direct. */
 function proxyFirstReason(req: BuiltRequest): string | null {
-  if (typeof window !== "undefined" && window.location.protocol === "https:" && req.url.startsWith("http:")) {
+  if (proxyCannotReach(req)) return null;
+  if (
+    typeof window !== "undefined" &&
+    window.location.protocol === "https:" &&
+    req.url.startsWith("http:") &&
+    !isLoopback(new URL(req.url).hostname)
+  ) {
     return "mixed content";
   }
   const bad = req.headers.find(([k]) => FORBIDDEN.test(k));
@@ -225,6 +243,14 @@ export async function sendRequest(req: BuiltRequest, opts: SendOptions): Promise
     return { ok: true, data: await sendDirect(req, opts) };
   } catch (e) {
     if (e instanceof CancelledError || e instanceof TimeoutError) return errorOf(e, false);
+    if (proxyCannotReach(req)) {
+      const host = new URL(req.url).host;
+      return errorOf(new Error(`Trình duyệt không gọi được ${host}`), false, [
+        `Server ở ${host} chưa chạy trên máy bạn.`,
+        `API chưa bật CORS cho ${window.location.origin} (thêm origin này vào cấu hình CORS của backend).`,
+        "Proxy chạy trên server deploy nên không với tới localhost của máy bạn; muốn dùng proxy hãy chạy app bằng npm run dev.",
+      ]);
+    }
     if (opts.mode === "auto") return goProxy();
     return errorOf(new Error("Không gọi được API trực tiếp từ trình duyệt"), false, [
       ...DIRECT_HINTS,
